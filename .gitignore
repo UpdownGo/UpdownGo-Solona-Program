@@ -1,0 +1,9 @@
+# Build output
+/target/
+*.so
+
+# Local state and secrets
+.local/
+*-keypair.json
+.env*
+.DS_Store
