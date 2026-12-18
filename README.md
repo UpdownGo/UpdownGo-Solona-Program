@@ -1,16 +1,61 @@
-# UpdownGo Solana Program
+# UpdownGo Solana programs
 
-Solana (Anchor) program for UpdownGo: **isolated-margin leverage trading settled entirely in the market's quote token**, with no order book and no counterparty. Traders post margin in the quote token (for example WSOL); every profit, loss, management fee and liquidation reward is paid in that same token; and each market pays profit only from its own custody. On top of that core the program implements **unpaid-profit staking**, **per-order builder fees**, **take-profit / stop-loss tiers**, **per-wallet leverage preferences** and **registry-scoped governance**.
+UpdownGo settles isolated-margin trades in each market's quote token. Traders trade at a mark price without an order book. Each market pays profits from its own vault. Optional hooks apply trade limits, fees and rewards.
 
-This repository is the program source only: no clients, deployment tooling, deployment metadata or keys.
+This public review snapshot contains eight on-chain programs, three shared Rust libraries and their host test fixtures. The last source change to the Solana contracts was `bad1a7e051fa9eed74825b8cc5611fbcde59bf30`. The only edits to the imported contracts translate the `PositionRound` and `ReduceOnly` messages into English. Their error codes remain 6004 and 6005. The snapshot excludes clients, deployment scripts, keys and deployed binaries. It makes no claim of equivalence to a specific deployment.
 
-**License.** PolyForm Noncommercial 1.0.0. Research, study and other noncommercial use, including modifications for noncommercial purposes, is permitted. Commercial use of this code, or of modified versions of it, is not. See [LICENSE](LICENSE).
+Licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
+
+## Review map
+
+Start with [the trading entry points](contracts/solana/src/lib.rs). The table follows calls from the core into the other programs. Each crate keeps its own manifest and lockfile.
+
+| Crate | What to review |
+|---|---|
+| [solana](contracts/solana/src) | Market custody, order execution, settlement, risk, governance and calls to other programs |
+| [solana-price-interface](contracts/solana-price-interface/src) | Shared pricing request and response encoding |
+| [solana-pricing](contracts/solana-pricing/src) | Price policies, provider accounts, source validation and mark calculation |
+| [solana-hook-interface](contracts/solana-hook-interface/src) | Shared account layouts, commands and V2 decisions |
+| [solana-hook-governance](contracts/solana-hook-governance/src) | Governance inputs and compilation of V2 plans |
+| [solana-hook-registry](contracts/solana-hook-registry/src) | Hook registration and plan publication |
+| [solana-guard-hook](contracts/solana-guard-hook/src) | Pre-trade checks on risk and added exposure |
+| [solana-fee-hook](contracts/solana-fee-hook/src) | Fee calculations before and after execution |
+| [solana-reward-hook](contracts/solana-reward-hook/src) | Reward decisions and state updates |
+| [solana-reward-pool](contracts/solana-reward-pool/src) | Funding and authorized reward payments |
+| [solana-stake-earn](contracts/solana-stake-earn/src) | Earn positions, revenue credits and shared pool accounting |
+
+## Build and test
+
+Use Rust and Cargo for host tests. Run these commands from the repository root. The core manifest has moved to `contracts/solana/Cargo.toml`. A shared target directory lets Cargo reuse build artifacts across the independent crates.
+
+```sh
+set -e
+export CARGO_TARGET_DIR="$PWD/target"
+for manifest in contracts/solana*/Cargo.toml; do
+  cargo test --locked --manifest-path "$manifest"
+done
+```
+
+The core runs [unit vectors](spec/settlements.json) and [host tests](tests/contracts/solana/host.rs) covering [settlement conservation](spec/contracts/settlements.json), integer limits and maintenance rules. Pricing tests use the [Phoenix fixture](spec/fixtures/phoenix-equity.json). Some crates only have compilation checks. These tests do not execute transactions on a validator.
+
+To build the eight SBF binaries, install the Solana CLI with `cargo-build-sbf`. The following loop skips the three library-only crates.
+
+```sh
+set -e
+export CARGO_TARGET_DIR="$PWD/target"
+for manifest in contracts/solana*/Cargo.toml; do
+  grep -q cdylib "$manifest" || continue
+  cargo build-sbf --manifest-path "$manifest" -- --locked
+done
+```
+
+The [core build script](contracts/solana/build.rs) reads `SOLANA_PROGRAM_ID`. The [pricing build script](contracts/solana-pricing/build.rs) reads the same value for the core and `SOLANA_PRICING_PROGRAM_ID` for itself. Leave both unset for the compiled defaults. Pricing also embeds the [legacy DEX configuration](contracts/solana-pricing/config/dex-v1.json).
 
 ## Mechanism
 
 ### Markets and custody
 
-A `Market` (PDA seeds `["market", admin, base, quote]`) owns one SPL token account, `custody` (`["custody", market]`), which is the only place quote tokens move through. Its balance is tracked as three logical pots:
+A `Market` (PDA seeds `["market", admin, base, quote]`) owns one SPL token account, `custody` (`["custody", market]`), for core settlement. The market tracks three balances. When staking is enabled, the stake pool also tracks reserved cash in custody.
 
 | Pot | Field | Grows from | Spent on |
 |---|---|---|---|
@@ -18,7 +63,7 @@ A `Market` (PDA seeds `["market", admin, base, quote]`) owns one SPL token accou
 | Vault | `vault` | `fund`, every realized loss, the vault share of fees | the **only** source of payable profit |
 | Fees | `fees` | platform share of collected fees | `collect_fees` to the treasury |
 
-Each market is independent: a profit is paid only from that market's vault, and a profit the vault cannot cover is **unpaid profit**, which becomes staking shares (below) rather than being minted from elsewhere. Every exit preserves the balance: *released margin + profit paid = trader payout + fees + liquidation reward + deposit back into the vault*.
+Each market is independent: a profit is paid only from that market's vault, and a profit the vault cannot cover is **unpaid profit**, which can become staking shares when staking is enabled. The core settlement identity is *released margin + profit paid = trader payout + fees + liquidation reward + deposit back into the vault*.
 
 A market is either **unmanaged** (created by an admin with `create`) or **managed** (activated through the registry with `activate_new` / `activate_v2`, which pins it as the current market of a registered pair and hands it to registry roles). New exposure is refused on a paused market; reducing or exiting stays possible.
 
@@ -26,7 +71,7 @@ A market is either **unmanaged** (created by an admin with `create`) or **manage
 
 Each (market, owner) pair has one `NetPosition` (`["net", market, owner]`): a `Position` snapshot (`margin`, `lev`, `long`, `opened`, entry price, `Risk` terms), the integer `quantity` (scaled by 10³⁰), the open `cost`, the accrued-fee `fee_numerator`, a `pnl_remainder` that carries fractional PnL across partial exits, a `version` and a `round`.
 
-Orders are market orders filled at the current **mark price**; nothing rests on chain.
+Orders execute at the current **mark price**. Ordinary orders require `version = 0`. Adjustments must match the current position version. A reduce-only request must carry the current nonzero round. For legacy positions with round zero, review `initialize_position_round` before submitting a reduction.
 
 | Instruction | Effect |
 |---|---|
@@ -40,14 +85,26 @@ Orders are market orders filled at the current **mark price**; nothing rests on 
 
 Filling rules (`netting.rs`):
 
-- Added quantity costs `⌈quantity × mark / 10³⁰⌉` on buys and `⌊quantity × mark / 10³⁰⌋` on sells, and requires margin `⌈cost / leverage⌉`; the entry price is the cost-weighted average.
+- Added quantity costs `⌈quantity × mark / 10³⁰⌉` on buys and `⌊quantity × mark / 10³⁰⌋` on sells, and requires margin `⌈cost / leverage⌉`; the entry price is the total cost scaled by 10³⁰ and divided by total quantity.
 - An order in the position's direction adds to it. An opposite order first **reduces** (realizing PnL and fees on that slice) and only then opens the remainder as a **new round** (`round += 1`), which reduce-only orders and TP/SL tiers bind to.
 - The management fee accrues every second the position is open: `fee_numerator += cost × daily_bps × elapsed`.
 - `limit`, `deadline` and `max_debit` (the largest tolerated net wallet outflow) are enforced, and whatever is left open must stand above its maintenance line or the whole order fails (`Fault::Exit`).
 
-### Mark price (`prices.rs`, `pump.rs`)
+### Mark price
 
-Governance picks one of three sources: a **publisher** pushing prices with `publish` (accepted for 60 seconds); **Pyth** `PriceUpdateV2` feeds via `set_price_policy`, a numerator plus optional denominator feed (so BTC/USDC is BTC/USD ÷ USDC/USD) with `max_age` and `max_conf_bps` limits; or the **PumpSwap** spot pool (`bind_pump`, WSOL-quoted markets only), priced from the pool's reserves. Every price is a positive integer scaled by 10¹⁸ and below 2⁹⁶. TWAP sampling is retired: `sample_pump` always fails.
+[prices.rs](contracts/solana/src/prices.rs) selects the pricing path from the market account layout. For a migrated market, it verifies the registry pricing configuration, executable program, market and policy PDA before calling the pricing program. A rejected routed price fails the instruction. There is no fallback to a local price.
+
+Use `resolve_mark_price_accounts_v1` to trace account discovery and [read_mark_v1](contracts/solana-pricing/src/lib.rs) to trace execution. The pricing program includes publisher and oracle feeds, Scope, Chainlink, Doves, Phoenix, DEX pools and Pump cross rates. Review the applicable policy and source-specific checks alongside any configured price floors and supply guard.
+
+Older layouts retain the local publisher, feed policy and PumpSwap paths. The retired `sample_pump` instruction returns `Fault::Price`.
+
+### Trade hooks and rewards
+
+Governance binds a market to a hook plan through `bind_hooks`. For `submit_hook_order_v2`, the first `hook_accounts` remaining accounts belong to the hook session. The program checks the supplied revision and SHA-256 digest against the plan before executing the order. Other paths, including legacy exits, use [split_suffix](contracts/solana/src/hooks.rs) to separate hook accounts from pricing and settlement accounts.
+
+Follow [execute_with_hooks](contracts/solana/src/netting.rs) into [Session::run](contracts/solana/src/hooks.rs) to review pre-trade decisions, settlement and post-trade payments. For reward account creation, see [reward_init.rs](contracts/solana/src/hooks/reward_init.rs). Compare requested, actual and unpaid amounts in `HookEventV3` when reviewing distributions. A successful trade alone does not establish that a reward was paid.
+
+The reward pool pays from a funded token vault. Platform Earn can credit multiple authorized markets to one pool. Its accounts and revenue index are separate from the per-market unpaid-profit shares described below.
 
 ### Settlement and liquidation (`math.rs`, `netting.rs`)
 
@@ -56,10 +113,10 @@ With margin `A`, open cost `N`, mark price `P`, seconds held `t`:
 | Quantity | Rule |
 |---|---|
 | Unrealized PnL `U` | long: `(quantity × P − N × 10³⁰) / 10³⁰`; short: its negative. Fractional dust is carried in `pnl_remainder` across partial exits and truncated at the final exit. |
-| Accrued management fee `F` | `⌊N × daily_bps × t / 86 400 000⌋`, and at least one base unit when the daily rate is non-zero |
+| Accrued management fee `F` | `⌊N × daily_bps × t / 864 000 000⌋`, for constant cost. V2 applies a one-unit minimum for a nonzero daily rate on full settlement. Partial reductions carry fractional fees forward |
 | Liquidation | `(A + U − F) × 10 000 ≤ N × maintenance_bps` |
 | Payable profit `G` | voluntary exit: `min(max(U, 0), vault)`; liquidation: `0` |
-| Unpaid profit `X` | `max(U, 0) − G` on a voluntary exit; becomes staking shares |
+| Unpaid profit `X` | `max(U, 0) − G` on a voluntary exit; becomes shares if staking is enabled |
 
 **Voluntary exit.** The loss `D = max(−U, 0)` goes to the vault. `H = A + G − D`; the management fee takes `min(F, H)`; then the close fee and builder fee, each capped by what is left; the remainder is paid to the trader.
 
@@ -82,7 +139,7 @@ flowchart LR
     fees -->|"collect_fees"| treasury["Treasury"]
 ```
 
-Legacy per-position `Position` accounts can still be previewed, closed and liquidated (`preview`, `close`, `liquidate`) and folded into the net model with `index_legacy`; opening new ones is disabled.
+Legacy per-position `Position` accounts can still be previewed, closed and liquidated (`preview`, `close`, `liquidate`) and accounted for with `index_legacy`; opening new ones is disabled.
 
 ### Fees and revenue split (`fees.rs`, `registry.rs`)
 
@@ -93,7 +150,7 @@ Legacy per-position `Position` accounts can still be previewed, closed and liqui
 | Management fee `daily` bps per day | open cost, accrued per second | settlement proceeds |
 | Builder fee `fee_tenths_bps` (1 unit = 0.001 % of notional) | per order, trader-signed, capped by the market's builder cap (default 100 = 0.1 %) | wallet and proceeds, straight to the builder |
 
-Open fee, close fee and management fee each carry a `FeeSplit { vault, stake, platform }` in basis points summing to 10 000 (default 0 / 0 / 100, i.e. all platform), set as a registry default and overridable per market (`set_default_item_fee_split`, `set_pool_item_fee_split`). Stake and platform amounts round down; the remainder, including dust, goes to the vault. Realized losses go to the vault except the market's `stake_bps` share, which is reserved for stakers while shares exist. The platform share accumulates in `fees` until the finance role calls `collect_fees`, which pays the registry treasury's token account.
+Open fee, close fee and management fee each carry a `FeeSplit { vault, stake, platform }` in basis points summing to 10 000 (default 0 / 0 / 10 000, i.e. all platform), set as a registry default and overridable per market (`set_default_item_fee_split`, `set_pool_item_fee_split`). Stake and platform amounts round down; the remainder, including dust, goes to the vault. Realized losses go to the vault except the market's `stake_bps` share, which is reserved for stakers while shares exist. The platform share accumulates in `fees` until the finance role calls `collect_fees`, which pays the registry treasury's token account.
 
 ### Unpaid-profit staking (`stake.rs`)
 
@@ -131,21 +188,4 @@ Maintenance margin (v2) has a registry-wide default (`set_default_maintenance_v2
 
 ### Precision and safety
 
-All products use a 256-bit wide integer (`uint`), arithmetic is checked, and release builds keep overflow checks on. Every ratio floors, fees round down per item, and any narrowing to `u64` / `u128` that does not fit fails closed with `Fault::Terms`. Program errors: `Terms` (6000), `Price` (6001), `Denied` (6002), `Exit` (6003, position at or below maintenance), `PositionRound` (6004), `ReduceOnly` (6005).
-
-## Layout
-
-| File | Responsibility |
-|---|---|
-| `src/lib.rs` | entry point, every instruction, `Market` / `Position`, custody transfers, errors |
-| `src/netting.rs` | `NetPosition`, order execution, reduce-only, net liquidation |
-| `src/math.rs` | `Risk`, `Settlement`, wide-integer settlement evaluation |
-| `src/stake.rs` | unpaid-profit staking pool and balances |
-| `src/fees.rs` | per-item fee splits and their account layout |
-| `src/conditional.rs` | take-profit / stop-loss tiers |
-| `src/leverage.rs` | leverage defaults and wallet preferences |
-| `src/prices.rs`, `src/pump.rs` | Pyth feed pricing, PumpSwap spot pricing |
-| `src/registry.rs` | registry, assets, pairs, market membership, default fee split |
-| `src/maintenance.rs`, `src/maintenance_v2.rs`, `src/risk_migration.rs` | maintenance-margin policies, their migration, account upgrades |
-| `src/events.rs` | event structs |
-| `spec/settlements.json` | settlement vectors read by the unit tests in `src/math.rs` |
+[math.rs](contracts/solana/src/math.rs) uses 256-bit integers for settlement. [netting.rs](contracts/solana/src/netting.rs) handles rounding for added exposure and carries remainders across reductions. Release profiles enable overflow checks. The core errors are `Terms` (6000), `Price` (6001), `Denied` (6002), `Exit` (6003), `PositionRound` (6004) and `ReduceOnly` (6005).

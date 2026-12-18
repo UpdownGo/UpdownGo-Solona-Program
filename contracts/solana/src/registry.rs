@@ -234,3 +234,163 @@ pub fn append_fixed_pair(ctx: Context<RegisterPair>, page_number: u64) -> Result
     a.directory.count = count.checked_add(1).ok_or(Fault::Terms)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    #[test]
+    fn symbol_must_identify_the_registered_asset() {
+        let id = Pubkey::new_from_array(anchor_lang::solana_program::hash::hash(b"AtomicTrade:asset:BTC").to_bytes());
+        assert!(valid_symbol(id, "BTC"));
+        assert!(!valid_symbol(id, "ETH"));
+        assert!(!valid_symbol(id, "btc"));
+    }
+}
+fn valid_symbol(id: Pubkey, symbol: &str) -> bool {
+    let bytes = symbol.as_bytes();
+    (2..=12).contains(&bytes.len()) && bytes[0].is_ascii_uppercase()
+        && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && anchor_lang::solana_program::hash::hashv(&[b"AtomicTrade:asset:", bytes]).to_bytes() == id.to_bytes()
+}
+
+#[account]
+pub struct SyntheticMetadata {
+    pub symbol: String,
+}
+
+#[derive(Accounts)]
+#[instruction(id: Pubkey)]
+pub struct RegisterSynthetic<'info> {
+    #[account(mut)]
+    pub signer: Signer<'info>,
+    #[account(constraint=registry.governor==signer.key() || registry.registrar==signer.key())]
+    pub registry: Account<'info, Registry>,
+    #[account(seeds=[b"asset",registry.key().as_ref(),id.as_ref()],bump)]
+    pub asset: Account<'info, Asset>,
+    #[account(init_if_needed,payer=signer,space=24,seeds=[b"synthetic",registry.key().as_ref(),id.as_ref()],bump)]
+    pub metadata: Account<'info, SyntheticMetadata>,
+    pub system_program: Program<'info, System>,
+}
+
+pub fn register_symbol(ctx: Context<RegisterSynthetic>, id: Pubkey, symbol: String) -> Result<()> {
+    require!(valid_symbol(id, &symbol), Fault::Terms);
+    require!(ctx.accounts.metadata.symbol.is_empty() || ctx.accounts.metadata.symbol == symbol, Fault::Terms);
+    ctx.accounts.metadata.symbol = symbol;
+    Ok(())
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct RegistryPricing {
+    pub registry: Pubkey,
+    pub price_program: Pubkey,
+}
+
+#[derive(Accounts)]
+pub struct ConfigurePricing<'info> {
+    #[account(mut)]
+    pub governor: Signer<'info>,
+    #[account(has_one = governor)]
+    pub registry: Account<'info, Registry>,
+    #[account(init_if_needed, payer = governor, space = 8 + RegistryPricing::INIT_SPACE,
+        seeds = [b"registry-pricing", registry.key().as_ref()], bump)]
+    pub pricing: Account<'info, RegistryPricing>,
+    /// CHECK: Governance selects the executable used for read-only pricing calls.
+    #[account(executable, constraint = price_program.key() != crate::ID @ Fault::Terms)]
+    pub price_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[event]
+pub struct RegistryPriceProgramChangedV1 {
+    pub registry: Pubkey,
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+#[derive(Accounts)]
+pub struct PreviewExternalMark<'info> {
+    pub market: Account<'info, Market>,
+    #[account(seeds = [b"membership", market.key().as_ref()], bump, has_one = market)]
+    pub membership: Account<'info, Membership>,
+    #[account(seeds = [b"registry-pricing", membership.registry.as_ref()], bump,
+        constraint = pricing.registry == membership.registry @ Fault::Price)]
+    pub pricing: Account<'info, RegistryPricing>,
+    /// CHECK: Address and executable status bind this call to the governed price program.
+    #[account(address = pricing.price_program, executable)]
+    pub price_program: UncheckedAccount<'info>,
+    /// CHECK: Canonical strategy PDA, interpreted by the verified price program.
+    #[account(seeds = [b"policy", crate::ID.as_ref(), market.key().as_ref()], bump,
+        seeds::program = price_program.key(), owner = price_program.key())]
+    pub policy: UncheckedAccount<'info>,
+}
+
+pub fn external_mark<'info>(
+    accounts: &PreviewExternalMark<'info>,
+    feeds: &[AccountInfo<'info>],
+) -> Result<u128> {
+    invoke_mark(&accounts.market.to_account_info(), &accounts.policy.to_account_info(),
+        &accounts.price_program.to_account_info(), feeds, Clock::get()?.unix_timestamp)
+}
+
+pub fn invoke_mark<'info>(
+    market: &AccountInfo<'info>,
+    policy: &AccountInfo<'info>,
+    program: &AccountInfo<'info>,
+    feeds: &[AccountInfo<'info>],
+    now: i64,
+) -> Result<u128> {
+    use anchor_lang::solana_program::{
+        instruction::{AccountMeta, Instruction},
+        program::{get_return_data, invoke},
+    };
+    let program_id = program.key();
+    let mut infos = vec![market.clone(), policy.clone()];
+    infos.extend_from_slice(feeds);
+    let instruction = Instruction {
+        program_id,
+        accounts: infos.iter().map(|a| AccountMeta::new_readonly(a.key(), false)).collect(),
+        // Anchor discriminator for global:read_mark_v1.
+        data: [50, 86, 85, 41, 247, 156, 206, 215].to_vec(),
+    };
+    infos.push(program.clone());
+    invoke(&instruction, &infos)?;
+    let (producer, data) = get_return_data().ok_or(Fault::Price)?;
+    require_keys_eq!(producer, program_id, Fault::Price);
+    let mark = atomic_trade_price_interface::Mark::decode(
+        &data, market.key().to_bytes(), now,
+    ).ok_or(Fault::Price)?;
+    Ok(mark.price18)
+}
+
+pub fn resolve_mark_price_accounts<'info>(
+    a: &PreviewExternalMark<'info>,
+    discovery: &[AccountInfo<'info>],
+) -> Result<()> {
+    use anchor_lang::solana_program::{
+        instruction::{AccountMeta, Instruction},
+        program::{get_return_data, invoke, set_return_data},
+    };
+    let market = a.market.key();
+    require!(prices::routing_registry(&a.market.to_account_info().try_borrow_data()?)?
+        == Some(a.membership.registry), Fault::Price);
+    let [source] = discovery else { return err!(Fault::Price); };
+    let program = a.price_program.key();
+    let expected = Pubkey::find_program_address(&[b"source", market.as_ref()], &program).0;
+    require_keys_eq!(source.key(), expected, Fault::Price);
+    let infos = [a.market.to_account_info(), a.policy.to_account_info(), source.clone(), a.price_program.to_account_info()];
+    let instruction = Instruction {
+        program_id: program,
+        accounts: infos[..3].iter().map(|i| AccountMeta::new_readonly(i.key(), false)).collect(),
+        data: [46, 126, 117, 176, 160, 161, 19, 27].to_vec(),
+    };
+    invoke(&instruction, &infos)?;
+    let (producer, bytes) = get_return_data().ok_or(Fault::Price)?;
+    require_keys_eq!(producer, program, Fault::Price);
+    let mut list = atomic_trade_price_interface::MarkPriceAccounts::decode_feeds(&bytes, market.to_bytes()).ok_or(Fault::Price)?;
+    let mut addresses = vec![a.pricing.key().to_bytes(), program.to_bytes(), market.to_bytes(), a.policy.key().to_bytes()];
+    addresses.append(&mut list.addresses);
+    list.addresses = addresses;
+    set_return_data(&list.encode().ok_or(Fault::Price)?);
+    Ok(())
+}

@@ -115,10 +115,7 @@ pub fn legacy_enabled(registry: &Account<Registry>) -> Result<()> {
 fn validate_market_layout(market: &Account<Market>) -> Result<()> {
     let info = market.to_account_info();
     let data = info.try_borrow_data()?;
-    require!(
-        data.len() == MARKET_BASE || data.len() == MARKET_BASE + ITEM_BYTES,
-        Fault::Terms
-    );
+    prices::routing_registry(&data)?;
     ItemSplits::read(&data, MARKET_BASE)?;
     Ok(())
 }

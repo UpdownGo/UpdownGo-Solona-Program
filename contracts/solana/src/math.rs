@@ -87,7 +87,7 @@ pub(crate) fn settle(
 #[test]
 fn shared_settlements() {
     let rows: Vec<[u64; 16]> =
-        serde_json::from_str(include_str!("../spec/settlements.json")).unwrap();
+        serde_json::from_str(include_str!("../../../spec/settlements.json")).unwrap();
     for [margin, l, long, entry, price, scale, elapsed, vault, loss, magnitude, paid, fee, reward, payout, deposit, liq] in
         rows
     {

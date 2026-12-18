@@ -47,7 +47,7 @@ fn slice<const N: usize>(d: &[u8], offset: usize) -> Result<[u8; N]> {
 pub fn curve(base: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"bonding-curve", base.as_ref()], &PUMP).0
 }
-fn pool_address(base: &Pubkey) -> Pubkey {
+pub fn pool_address(base: &Pubkey) -> Pubkey {
     let creator = Pubkey::find_program_address(&[b"pool-authority", base.as_ref()], &PUMP).0;
     Pubkey::find_program_address(
         &[
@@ -70,7 +70,7 @@ impl PumpWindow {
         accounts: &[AccountInfo],
     ) -> Result<()> {
         require!(pool && decimals <= 18, Fault::Price);
-        let source = pool_address(&base);
+        let source = accounts.first().ok_or(Fault::Price)?.key();
         *self = Self {
             source,
             decimals,
@@ -206,7 +206,7 @@ mod tests {
             terms: Risk::default(),
             rules_version: 1, indexed: false,
         };
-        let pool = pool_address(&base);
+        let pool = Pubkey::new_unique();
         let vault = |mint: Pubkey, amount: u64| {
             let mut data = vec![0; 165];
             data[..32].copy_from_slice(mint.as_ref());
@@ -223,6 +223,7 @@ mod tests {
         }
         let migrated = [fixture(pool, SWAP, data), a, b];
         w.bind(base, 6, true, &migrated).unwrap();
+        assert_eq!(w.source, pool);
         let mark = w.execution_price(base, &migrated, 122).unwrap();
         assert_eq!(mark, 3_000_000_000_000_000_000);
         let exit = math::evaluate(&old_position, mark, 1, 20_000);

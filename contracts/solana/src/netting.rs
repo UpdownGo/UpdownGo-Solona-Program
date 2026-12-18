@@ -189,6 +189,24 @@ impl<'info> NetOrder<'info> {
 
     pub fn execute(
         &mut self,
+        args: OrderArgs,
+        adjust: bool,
+        preview: bool,
+        margin_delta: Option<i64>,
+        feeds: &[AccountInfo<'info>],
+        builder: Option<(AccountInfo<'info>, u16)>,
+        reduce_round: Option<u64>,
+    ) -> Result<NetFill> {
+        let (feeds, suffix) = hooks::split_suffix(&self.funds.market, feeds)?;
+        let session = if suffix.is_empty() { None } else {
+            Some(hooks::Session::new(&self.funds, suffix, false)?)
+        };
+        self.execute_with_hooks(args, adjust, preview, margin_delta, feeds, builder, reduce_round, session.as_ref())
+    }
+
+    #[inline(never)]
+    pub fn execute_with_hooks(
+        &mut self,
         mut args: OrderArgs,
         adjust: bool,
         preview: bool,
@@ -196,6 +214,7 @@ impl<'info> NetOrder<'info> {
         feeds: &[AccountInfo],
         builder: Option<(AccountInfo<'info>, u16)>,
         reduce_round: Option<u64>,
+        hooks: Option<&hooks::Session<'_, 'info>>,
     ) -> Result<NetFill> {
         let now = Clock::get()?.unix_timestamp;
         let needs_terms = if adjust { margin_delta.is_none() } else {
@@ -231,6 +250,10 @@ impl<'info> NetOrder<'info> {
         let old_entry = n.position.entry;
         let mut builder_cut = 0u64;
         let mut realized = Settlement::default();
+        let mut trade = atomic_hook_interface::Trade { owner: self.funds.actor.key(), ..Default::default() };
+        let mut prepaid = 0;
+        let mut earn_before = 0;
+        let mut available_after = 0u64;
         if n.quantity > 0 {
             require!(!n.result(mark, now, m.vault).liquidation, Fault::Exit);
             let duration = (now - n.position.opened).max(0) as u64;
@@ -257,6 +280,16 @@ impl<'info> NetOrder<'info> {
         let mut reduced = 0;
         let mut added = 0;
         let debit;
+        if adjust {
+            let risk = if margin_delta.is_some_and(|v|v<0) {8} else if margin_delta.is_none() && args.leverage>n.position.lev {4} else {0};
+            if risk!=0 {
+                let a=m.to_account_info();
+                if a.data_len()==hooks::SIZE && a.try_borrow_data()?[hooks::SIZE-65] & (risk<<4)!=0 {
+                    let session=hooks.ok_or(Fault::Denied)?;
+                    session.adjustment(m,stake_accounts,risk,mark,n.round,&mut trade,preview)?;
+                }
+            }
+        }
         if let Some(delta) = margin_delta {
             require!(delta != 0 && args.leverage == n.position.lev, Fault::Terms);
             n.position.margin = before.checked_add_signed(delta).ok_or(Fault::Terms)?;
@@ -294,6 +327,19 @@ impl<'info> NetOrder<'info> {
                 reduced = n.quantity.min(args.quantity);
             }
             added = args.quantity - reduced;
+            let risk = if added == 0 { 0 } else if n.quantity == 0 || reduced != 0 { 1 } else { 2 };
+            if let Some(session) = hooks {
+                session.facts(m,stake_accounts,risk,mark,n.round)?;
+                trade.added = added;
+                trade.reduced = reduced;
+                trade.fees[0] = execution_fee(added, mark, m.open_bps)?.try_into().map_err(|_| Fault::Terms)?;
+                let splits = fees::resolve(m, stake_accounts)?.0;
+                let available = splits[0].allocate(trade.fees[0], false).2;
+                (prepaid, earn_before) = session.run(m, &mut trade, false, available, preview)?;
+                added = trade.added;
+            } else {
+                hooks::legacy(m, self.funds.actor.key(), risk)?;
+            }
             if added > 0 {
                 require!(allowed && args.leverage <= m.terms.max_lev, Fault::Denied);
             }
@@ -348,6 +394,18 @@ impl<'info> NetOrder<'info> {
             m.fees = m.fees.checked_add(charged).ok_or(Fault::Terms)?;
             if !preview {
                 stake::book(m, stake_accounts, self.funds.actor.key(), &realized, opening, closing)?;
+            }
+            if hooks.is_some() {
+                trade.fees = [opening, closing, realized.fee];
+                trade.loss = realized.deposit;
+                trade.volume = narrow((Wide::from(added) + Wide::from(reduced)) * Wide::from(mark) / Wide::from(SCALE))?;
+                let splits = fees::resolve(m, stake_accounts)?.0;
+                for (i, amount) in trade.fees.iter().enumerate() {
+                    if i != 0 || reduced > 0 {
+                        available_after = available_after.checked_add(splits[i].allocate(*amount, false).2).ok_or(Fault::Terms)?;
+                    }
+                }
+                m.fees = m.fees.checked_sub(earn_before).ok_or(Fault::Terms)?;
             }
             realized.payout -= closing + builder_close;
             debit = i128::from(deposit) + i128::from(opening) + i128::from(builder_open) - i128::from(realized.payout);
@@ -431,7 +489,7 @@ impl<'info> NetOrder<'info> {
             });
         }
         if debit > 0 {
-            self.funds.pull(debit as u64)?;
+            self.funds.pull((debit as u64).checked_sub(prepaid).ok_or(Fault::Terms)?)?;
         }
         if debit < 0 {
             self.funds.pay((-debit) as u64)?;
@@ -442,6 +500,11 @@ impl<'info> NetOrder<'info> {
                 self.funds.pay_to(builder_cut, wallet)?;
                 emit!(BuilderPaid { market: self.funds.market.key(), owner: self.funds.actor.key(), recipient, amount: builder_cut });
             }
+        }
+        if let Some(session) = hooks.filter(|_| !adjust) {
+            session.result(&realized,mark);
+            let (_, paid) = session.run(&self.funds.market, &mut trade, true, available_after, false)?;
+            self.funds.market.fees = self.funds.market.fees.checked_sub(paid).ok_or(Fault::Terms)?;
         }
         self.funds.wallet.reload()?;
         emit!(PositionChange {
