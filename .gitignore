@@ -1,5 +1,5 @@
 # Build output
-/target/
+target/
 *.so
 
 # Local state and secrets

@@ -215,9 +215,14 @@ pub struct ConditionalTierFilledV1 {
     pub unpaid: [u64; 4],
 }
 
-pub fn execute(ctx: Context<ExecuteConditionalTier>, revision: u64) -> Result<()> {
+pub fn execute<'info>(ctx: Context<'_, '_, '_, 'info, ExecuteConditionalTier<'info>>, revision: u64) -> Result<()> {
     let a = ctx.accounts;
     let tier = &a.tier;
+    let (remaining, suffix) = hooks::split_suffix(&a.market, ctx.remaining_accounts)?;
+    let session = if suffix.is_empty() { None } else {
+        Some(hooks::Session::from_parts(a.market.to_account_info(), a.token_program.to_account_info(),
+            a.custody.to_account_info(), a.owner.to_account_info(), a.wallet.to_account_info(), suffix, false)?)
+    };
     let m = &mut a.market;
     let n = &mut a.net;
     let now = Clock::get()?.unix_timestamp;
@@ -229,7 +234,7 @@ pub fn execute(ctx: Context<ExecuteConditionalTier>, revision: u64) -> Result<()
         (m.net_ready || m.collateral == m.indexed_margin) && n.legacy_margin == 0,
         Fault::Denied
     );
-    let (stake_accounts, feeds) = stake::split(m, ctx.remaining_accounts, true)?;
+    let (stake_accounts, feeds) = stake::split(m, remaining, true)?;
     let mark = prices::mark(m, feeds, now)?;
     let long = n.position.long;
     let tp = tier.take_profit != 0
@@ -261,6 +266,8 @@ pub fn execute(ctx: Context<ExecuteConditionalTier>, revision: u64) -> Result<()
     )?;
     n.position.opened = now;
     let reduced = tier.quantity.min(n.quantity);
+    if let Some(s)=&session {s.facts(m,stake_accounts,0,mark,n.round)?;}
+    let trade = hooks::settlement_before(session.as_ref(), m, a.owner.key(), reduced)?;
     let mut r = netting::reduce_slice(n, m, reduced, mark, now)?;
     let unpaid = if r.loss {
         math::Wide::zero()
@@ -274,6 +281,7 @@ pub fn execute(ctx: Context<ExecuteConditionalTier>, revision: u64) -> Result<()
     let closing = execution_fee(reduced, mark, m.close_bps)?.min(r.payout.into()) as u64;
     m.fees = m.fees.checked_add(closing).ok_or(Fault::Terms)?;
     stake::book(m, stake_accounts, a.owner.key(), &r, 0, closing)?;
+    hooks::settlement_after(session.as_ref(), m, trade, stake_accounts, &r, closing, mark)?;
     r.payout -= closing;
     require!(
         n.quantity == 0 || !n.result(mark, now, m.vault).liquidation,

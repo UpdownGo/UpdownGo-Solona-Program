@@ -1,5 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
+pub mod hooks;
+pub use hooks::*;
 pub mod leverage;
 pub use leverage::*;
 pub mod conditional;
@@ -31,6 +33,38 @@ include!(concat!(env!("OUT_DIR"), "/program_id.rs"));
 #[program]
 pub mod atomic_trade {
     use super::*;
+    pub fn migrate_market_pricing<'info>(
+        ctx: Context<'_, '_, '_, 'info, MigrateMarketPricing<'info>>,
+        legacy_accounts: u8,
+    ) -> Result<()> {
+        prices::migrate_pricing(ctx.accounts, ctx.remaining_accounts, legacy_accounts)
+    }
+
+    pub fn resolve_mark_price_accounts_v1<'info>(
+        ctx: Context<'_, '_, '_, 'info, PreviewExternalMark<'info>>,
+    ) -> Result<()> {
+        registry::resolve_mark_price_accounts(ctx.accounts, ctx.remaining_accounts)
+    }
+
+    pub fn preview_external_mark<'info>(
+        ctx: Context<'_, '_, '_, 'info, PreviewExternalMark<'info>>,
+    ) -> Result<u128> {
+        registry::external_mark(&ctx.accounts, ctx.remaining_accounts)
+    }
+
+    pub fn configure_price_program(ctx: Context<ConfigurePricing>) -> Result<()> {
+        let pricing = &mut ctx.accounts.pricing;
+        let previous = pricing.price_program;
+        pricing.registry = ctx.accounts.registry.key();
+        pricing.price_program = ctx.accounts.price_program.key();
+        emit!(RegistryPriceProgramChangedV1 {
+            registry: pricing.registry,
+            previous,
+            current: pricing.price_program,
+        });
+        Ok(())
+    }
+
     pub fn set_market_leverage_default(ctx: Context<SetLeverageDefault>, leverage: u16) -> Result<()> {
         require!(leverage > 0 && leverage <= ctx.accounts.market.terms.max_lev, Fault::Terms);
         ctx.accounts.config.leverage = leverage;
@@ -50,7 +84,7 @@ pub mod atomic_trade {
         let user = read_optional::<UserLeveragePreference>(&ctx.accounts.preference)?.map_or(0, |v| v.leverage);
         Ok(resolve_preference(ctx.accounts.market.terms.max_lev, config, user))
     }
-    pub fn execute_conditional_tier(ctx: Context<ExecuteConditionalTier>, revision: u64) -> Result<()> {
+    pub fn execute_conditional_tier<'info>(ctx: Context<'_, '_, '_, 'info, ExecuteConditionalTier<'info>>, revision: u64) -> Result<()> {
         conditional::execute(ctx, revision)
     }
     pub fn set_conditional_tier(ctx: Context<SetConditionalTier>, round: u64, id: u64, revision: u64,
@@ -117,16 +151,44 @@ pub mod atomic_trade {
         });
         Ok(())
     }
-    pub fn preview_order(ctx: Context<NetOrder>, args: OrderArgs, adjust: bool) -> Result<NetFill> {
+    pub fn preview_order<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, adjust: bool) -> Result<NetFill> {
         ctx.accounts
             .execute(args, adjust, true, None, ctx.remaining_accounts, None, None)
     }
-    pub fn submit_order(ctx: Context<NetOrder>, args: OrderArgs) -> Result<NetFill> {
+    pub fn bind_hooks(ctx: Context<BindHooks>, enabled: bool) -> Result<()> {
+        hooks::bind(ctx.accounts, enabled)
+    }
+
+    pub fn submit_hook_order_v2<'info>(
+        ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, round: Option<u64>,
+        strict: bool, preview: bool, hook_accounts: u8, revision: u64, digest: [u8;32],
+    ) -> Result<NetFill> {
+        let count = usize::from(hook_accounts);
+        require!(count>0 && count<=ctx.remaining_accounts.len(),Fault::Terms);
+        let (accounts,feeds)=ctx.remaining_accounts.split_at(count);
+        let session=hooks::Session::new(&ctx.accounts.funds,accounts,strict)?;
+        require!(session.rules.is_some() && session.plan.revision==revision &&
+            anchor_lang::solana_program::hash::hash(&accounts[0].try_borrow_data()?).to_bytes()==digest, Fault::Denied);
+        ctx.accounts.execute_with_hooks(args,false,preview,None,feeds,None,round,Some(&session))
+    }
+
+    pub fn submit_hook_order<'info>(
+        ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, round: Option<u64>,
+        strict: bool, preview: bool, hook_accounts: u8,
+    ) -> Result<NetFill> {
+        let count = usize::from(hook_accounts);
+        require!(count <= ctx.remaining_accounts.len(), Fault::Terms);
+        let (accounts, feeds) = ctx.remaining_accounts.split_at(count);
+        let session = hooks::Session::new(&ctx.accounts.funds, accounts, strict)?;
+        ctx.accounts.execute_with_hooks(args, false, preview, None, feeds, None, round, Some(&session))
+    }
+
+    pub fn submit_order<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs) -> Result<NetFill> {
         ctx.accounts
             .execute(args, false, false, None, ctx.remaining_accounts, None, None)
     }
-    pub fn submit_builder_order(
-        ctx: Context<BuilderOrder>,
+    pub fn submit_builder_order<'info>(
+        ctx: Context<'_, '_, '_, 'info, BuilderOrder<'info>>,
         args: OrderArgs,
         fee_tenths_bps: u16,
     ) -> Result<NetFill> {
@@ -141,8 +203,8 @@ pub mod atomic_trade {
             None,
         )
     }
-    pub fn preview_builder_order(
-        ctx: Context<BuilderOrder>,
+    pub fn preview_builder_order<'info>(
+        ctx: Context<'_, '_, '_, 'info, BuilderOrder<'info>>,
         args: OrderArgs,
         fee_tenths_bps: u16,
     ) -> Result<NetFill> {
@@ -163,29 +225,29 @@ pub mod atomic_trade {
         emit!(PositionRoundStarted { market: ctx.accounts.market.key(), owner: ctx.accounts.net.position.owner, round: 1 });
         Ok(())
     }
-    pub fn reduce_order(ctx: Context<NetOrder>, args: OrderArgs, round: u64) -> Result<NetFill> {
+    pub fn reduce_order<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, round: u64) -> Result<NetFill> {
         ctx.accounts.execute(args, false, false, None, ctx.remaining_accounts, None, Some(round))
     }
-    pub fn preview_reduce_order(ctx: Context<NetOrder>, args: OrderArgs, round: u64) -> Result<NetFill> {
+    pub fn preview_reduce_order<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, round: u64) -> Result<NetFill> {
         ctx.accounts.execute(args, false, true, None, ctx.remaining_accounts, None, Some(round))
     }
-    pub fn reduce_builder_order(ctx: Context<BuilderOrder>, args: OrderArgs, round: u64, fee_tenths_bps: u16) -> Result<NetFill> {
+    pub fn reduce_builder_order<'info>(ctx: Context<'_, '_, '_, 'info, BuilderOrder<'info>>, args: OrderArgs, round: u64, fee_tenths_bps: u16) -> Result<NetFill> {
         let wallet = ctx.accounts.builder_wallet.to_account_info();
         ctx.accounts.order.execute(args, false, false, None, ctx.remaining_accounts, Some((wallet, fee_tenths_bps)), Some(round))
     }
-    pub fn preview_reduce_builder_order(ctx: Context<BuilderOrder>, args: OrderArgs, round: u64, fee_tenths_bps: u16) -> Result<NetFill> {
+    pub fn preview_reduce_builder_order<'info>(ctx: Context<'_, '_, '_, 'info, BuilderOrder<'info>>, args: OrderArgs, round: u64, fee_tenths_bps: u16) -> Result<NetFill> {
         let wallet = ctx.accounts.builder_wallet.to_account_info();
         ctx.accounts.order.execute(args, false, true, None, ctx.remaining_accounts, Some((wallet, fee_tenths_bps)), Some(round))
     }
-    pub fn adjust_leverage(ctx: Context<NetOrder>, args: OrderArgs) -> Result<NetFill> {
+    pub fn adjust_leverage<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs) -> Result<NetFill> {
         ctx.accounts
             .execute(args, true, false, None, ctx.remaining_accounts, None, None)
     }
-    pub fn preview_margin(ctx: Context<NetOrder>, args: OrderArgs, delta: i64) -> Result<NetFill> {
+    pub fn preview_margin<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, delta: i64) -> Result<NetFill> {
         ctx.accounts
             .execute(args, true, true, Some(delta), ctx.remaining_accounts, None, None)
     }
-    pub fn adjust_margin(ctx: Context<NetOrder>, args: OrderArgs, delta: i64) -> Result<NetFill> {
+    pub fn adjust_margin<'info>(ctx: Context<'_, '_, '_, 'info, NetOrder<'info>>, args: OrderArgs, delta: i64) -> Result<NetFill> {
         ctx.accounts
             .execute(args, true, false, Some(delta), ctx.remaining_accounts, None, None)
     }
@@ -198,19 +260,24 @@ pub mod atomic_trade {
             .min(result.payout.into()) as u64;
         Ok(result)
     }
-    pub fn liquidate_net(ctx: Context<NetLiquidate>) -> Result<()> {
+    pub fn liquidate_net<'info>(ctx: Context<'_, '_, '_, 'info, NetLiquidate<'info>>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         let a = ctx.accounts;
+        let (remaining, suffix) = hooks::split_suffix(&a.funds.market, ctx.remaining_accounts)?;
+        let session = if suffix.is_empty() { None } else { Some(hooks::Session::new(&a.funds, suffix, false)?) };
         let before_balances = Balances::read(&a.funds);
         let m = &mut a.funds.market;
-        let (stake_accounts, feeds) = stake::split(m, ctx.remaining_accounts, false)?;
+        let (stake_accounts, feeds) = stake::split(m, remaining, false)?;
         let mark = prices::mark(m, feeds, now)?;
         let r = a.net.result(mark, now, m.vault);
         require!(r.liquidation, Fault::Exit);
+        if let Some(s)=&session {s.facts(m,stake_accounts,0,mark,a.net.round)?;}
+        let trade = hooks::settlement_before(session.as_ref(), m, a.net.position.owner, a.net.quantity)?;
         m.collateral -= a.net.position.margin;
         m.vault += r.deposit;
         m.fees += r.fee;
         stake::book(m, stake_accounts, a.net.position.owner, &r, 0, 0)?;
+        hooks::settlement_after(session.as_ref(), m, trade, stake_accounts, &r, 0, mark)?;
         emit!(NetFill {
             market: m.key(),
             owner: a.net.position.owner,
@@ -290,6 +357,7 @@ pub mod atomic_trade {
         Ok(())
     }
     pub fn publish(ctx: Context<Publish>, price: u128, time: i64) -> Result<()> {
+        require!(prices::routing_registry(&ctx.accounts.market.to_account_info().try_borrow_data()?)?.is_none(), Fault::Price);
         let m = &mut ctx.accounts.market;
         require!(
             !m.external_prices
@@ -416,6 +484,10 @@ pub mod atomic_trade {
         });
         Ok(())
     }
+    pub fn register_synthetic(ctx: Context<RegisterSynthetic>, id: Pubkey, symbol: String) -> Result<()> {
+        registry::register_symbol(ctx, id, symbol)
+    }
+
     pub fn register_asset(ctx: Context<RegisterAsset>, id: Pubkey) -> Result<()> {
         require!(id != Pubkey::default(), Fault::Terms);
         emit!(AssetRegistered {
@@ -654,6 +726,7 @@ pub mod atomic_trade {
         Ok(())
     }
     pub fn set_publisher(ctx: Context<Control>, next: Pubkey) -> Result<()> {
+        require!(prices::routing_registry(&ctx.accounts.market.to_account_info().try_borrow_data()?)?.is_none(), Fault::Price);
         let a = ctx.accounts;
         require!(
             (a.registry.governor == a.signer.key() || a.registry.risk == a.signer.key()) && next != Pubkey::default(),
@@ -669,6 +742,7 @@ pub mod atomic_trade {
         Ok(())
     }
     pub fn bind_pump(ctx: Context<BindPump>, pool: bool) -> Result<()> {
+        require!(prices::routing_registry(&ctx.accounts.control.market.to_account_info().try_borrow_data()?)?.is_none(), Fault::Price);
         let a = ctx.accounts;
         require!(
             a.control.signer.key() == a.control.registry.governor
@@ -690,12 +764,27 @@ pub mod atomic_trade {
                 data.starts_with(&[23, 183, 248, 55, 96, 216, 172, 96]) && data.get(48) == Some(&1),
                 Fault::Price
             );
+            require_keys_eq!(sources.first().ok_or(Fault::Price)?.key(), pump::pool_address(&a.mint.key()), Fault::Price);
             sources
         } else {
             ctx.remaining_accounts
         };
         a.window
             .bind(a.mint.key(), a.mint.decimals, pool, sources)?;
+        a.control.market.external_prices = true;
+        a.control.market.pump_prices = true;
+        Ok(())
+    }
+    pub fn bind_pumpswap_pool(ctx: Context<BindPump>) -> Result<()> {
+        require!(prices::routing_registry(&ctx.accounts.control.market.to_account_info().try_borrow_data()?)?.is_none(), Fault::Price);
+        let a = ctx.accounts;
+        require!(
+            a.control.signer.key() == a.control.registry.governor
+                || a.control.signer.key() == a.control.registry.risk,
+            Fault::Denied
+        );
+        require_keys_eq!(a.control.market.quote, WSOL, Fault::Price);
+        a.window.bind(a.mint.key(), a.mint.decimals, true, ctx.remaining_accounts)?;
         a.control.market.external_prices = true;
         a.control.market.pump_prices = true;
         Ok(())
@@ -712,6 +801,7 @@ pub mod atomic_trade {
         max_age: u32,
         max_conf_bps: u16,
     ) -> Result<()> {
+        require!(prices::routing_registry(&ctx.accounts.control.market.to_account_info().try_borrow_data()?)?.is_none(), Fault::Price);
         let a = ctx.accounts;
         require!(
             a.control.signer.key() == a.control.registry.governor
@@ -785,14 +875,16 @@ pub mod atomic_trade {
         r.payout -= a.market.legacy_close_fee(&a.position, mark, &r)?;
         Ok(r)
     }
-    pub fn close(ctx: Context<Exit>, min_payout: u64, deadline: i64) -> Result<()> {
+    pub fn close<'info>(ctx: Context<'_, '_, '_, 'info, Exit<'info>>, min_payout: u64, deadline: i64) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         require!(
             ctx.accounts.position.owner == ctx.accounts.funds.actor.key() && now <= deadline,
             Fault::Denied
         );
+        let (remaining, suffix) = hooks::split_suffix(&ctx.accounts.funds.market, ctx.remaining_accounts)?;
+        let session = if suffix.is_empty() { None } else { Some(hooks::Session::new(&ctx.accounts.funds, suffix, false)?) };
         let (stake_accounts, rest) =
-            stake::split(&ctx.accounts.funds.market, ctx.remaining_accounts, true)?;
+            stake::split(&ctx.accounts.funds.market, remaining, true)?;
         let feeds = ctx.accounts.release_index(rest)?;
         let mark = prices::mark(&ctx.accounts.funds.market, feeds, now)?;
         let mut r = ctx
@@ -814,12 +906,14 @@ pub mod atomic_trade {
             .checked_add(fee)
             .ok_or(Fault::Terms)?;
         require!(!r.liquidation && r.payout >= min_payout, Fault::Exit);
-        ctx.accounts.finish(r, mark, stake_accounts, fee)
+        ctx.accounts.finish(r, mark, stake_accounts, fee, session.as_ref())
     }
-    pub fn liquidate(ctx: Context<Exit>) -> Result<()> {
+    pub fn liquidate<'info>(ctx: Context<'_, '_, '_, 'info, Exit<'info>>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
+        let (remaining, suffix) = hooks::split_suffix(&ctx.accounts.funds.market, ctx.remaining_accounts)?;
+        let session = if suffix.is_empty() { None } else { Some(hooks::Session::new(&ctx.accounts.funds, suffix, false)?) };
         let (stake_accounts, rest) =
-            stake::split(&ctx.accounts.funds.market, ctx.remaining_accounts, false)?;
+            stake::split(&ctx.accounts.funds.market, remaining, false)?;
         let feeds = ctx.accounts.release_index(rest)?;
         let mark = prices::mark(&ctx.accounts.funds.market, feeds, now)?;
         let r = ctx
@@ -828,7 +922,7 @@ pub mod atomic_trade {
             .market
             .result(&ctx.accounts.position, now, mark)?;
         require!(r.liquidation, Fault::Exit);
-        ctx.accounts.finish(r, mark, stake_accounts, 0)
+        ctx.accounts.finish(r, mark, stake_accounts, 0, session.as_ref())
     }
     pub fn withdraw_fees(ctx: Context<Funds>, amount: u64) -> Result<()> {
         let f = ctx.accounts;
@@ -1083,13 +1177,20 @@ impl Exit<'_> {
         mark: u128,
         stake_accounts: &[AccountInfo],
         trading: u64,
+        session: Option<&hooks::Session>,
     ) -> Result<()> {
         let before_balances = Balances::read(&self.funds);
         let m = &mut self.funds.market;
+        let reduced = if session.is_some() {
+            netting::narrow(math::Wide::from(self.position.margin) * self.position.lev * math::Wide::from(10u128.pow(30)) / self.position.entry)?
+        } else { 0 };
+        if let Some(s)=session {s.facts(m,stake_accounts,0,mark,0)?;}
+        let trade = hooks::settlement_before(session, m, self.position.owner, reduced)?;
         m.collateral -= self.position.margin;
         m.vault = m.vault - r.paid + r.deposit;
         m.fees += r.fee;
         stake::book(m, stake_accounts, self.position.owner, &r, 0, trading)?;
+        hooks::settlement_after(session, m, trade, stake_accounts, &r, trading, mark)?;
         emit!(Settled {
             position: self.position.key(),
             price: mark,
@@ -1142,9 +1243,9 @@ pub enum Fault {
     Price,
     Denied,
     Exit,
-    #[msg("仓位已清空、反转或重新开仓，请重新确认")]
+    #[msg("Position closed, reversed, or reopened. Please confirm again.")]
     PositionRound,
-    #[msg("平仓请求只允许减少现有仓位")]
+    #[msg("Close orders may only reduce an existing position.")]
     ReduceOnly,
 }
 

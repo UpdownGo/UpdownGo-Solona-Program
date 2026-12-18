@@ -1,0 +1,14 @@
+[package]
+name = "atomic-hook-registry"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+atomic-hook-governance = { path = "../solana-hook-governance" }
+atomic-hook-interface = { path = "../solana-hook-interface" }
+anchor-lang = "=0.31.1"
+[profile.release]
+overflow-checks = true
